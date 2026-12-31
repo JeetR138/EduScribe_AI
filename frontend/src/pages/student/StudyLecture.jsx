@@ -158,7 +158,6 @@ const StudyLecture = () => {
         headers: { Authorization: `Bearer ${token}` }
       });
       setQuizResult(res.data);
-      fetchLecture();
     } catch (err) {
       console.error(err);
     } finally {
@@ -576,7 +575,7 @@ const StudyLecture = () => {
                     {lecture.mcqs.map((mcq, idx) => {
                       const userAnswers = quizResult ? answers : (lecture.user_answers || {});
                       const selectedOpt = userAnswers[mcq.id];
-                      const correctOpt = mcq.correct_option;
+                      const correctOpt = quizResult?.correctAnswers?.[mcq.id] || mcq.correct_option;
                       
                       return (
                         <div key={mcq.id} style={{ background: 'var(--card-bg)', padding: '1.5rem', borderRadius: '1rem', border: '1px solid var(--border-color)' }}>

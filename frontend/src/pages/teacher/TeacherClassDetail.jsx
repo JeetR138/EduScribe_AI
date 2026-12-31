@@ -20,6 +20,7 @@ const RecordingStudio = ({ classroomId, onClose, onUploaded }) => {
   const [recordingTime, setRecordingTime] = useState(0);
   const [statusMsg, setStatusMsg] = useState('');
   const [statusType, setStatusType] = useState('');
+  const [isTranscribing, setIsTranscribing] = useState(false);
   const [audioUrl, setAudioUrl] = useState('');
   const [battery, setBattery] = useState(null);
   const [micName, setMicName] = useState('Microphone');
@@ -40,6 +41,7 @@ const RecordingStudio = ({ classroomId, onClose, onUploaded }) => {
   const transcriptAreaRef = useRef(null);
   const streamRef = useRef(null);
   const phaseRef = useRef('idle');
+  const recordingMimeTypeRef = useRef('audio/webm');
   // Clean flag to control auto-restart (replaces fragile _active custom property)
   const isListeningRef = useRef(false);
   // Keep language in a ref so onend closures always see the latest value
@@ -53,6 +55,8 @@ const RecordingStudio = ({ classroomId, onClose, onUploaded }) => {
   const analyserRef = useRef(null);
   const animationFrameRef = useRef(null);
   const volumeBarRef = useRef(null);
+  const microphoneSignalDetectedRef = useRef(false);
+  const microphoneCheckRef = useRef(null);
 
   /* ---------- Battery Level Sync ---------- */
   useEffect(() => {
@@ -113,6 +117,9 @@ const RecordingStudio = ({ classroomId, onClose, onUploaded }) => {
       
       // Average amplitude (0 to 128 max typically)
       let average = sum / bufferLength;
+      if (average > 2.5) {
+        microphoneSignalDetectedRef.current = true;
+      }
       
       // Multiply by a sensitivity factor to make it noticeable (e.g. * 3)
       let volumePct = Math.min(100, Math.max(3, (average * 3.5))); 
@@ -174,8 +181,9 @@ const RecordingStudio = ({ classroomId, onClose, onUploaded }) => {
     rec.onstart = () => {
       srRetryCountRef.current = 0; // successful start — reset backoff counter
       setSrStatus('listening');
+      setStatusMsg('Live transcription connected. Speak clearly near the microphone.');
+      setStatusType('success');
       // Clear any previous network-error message so it doesn't confuse the teacher
-      setStatusMsg(prev => prev.toLowerCase().includes('speech') ? '' : prev);
       console.log('[Speech] Started, lang:', rec.lang);
     };
 
@@ -211,11 +219,10 @@ const RecordingStudio = ({ classroomId, onClose, onUploaded }) => {
         setStatusMsg('Microphone permission denied. Click the lock icon in your browser address bar, allow microphone, then refresh.');
         setStatusType('error');
       } else if (e.error === 'network') {
-        // Chrome cannot reach Google's speech servers.
-        // DON'T show a big red banner — just update the pill quietly.
-        // onend will fire next and trigger the exponential-backoff retry.
-        srRetryCountRef.current += 1;
-        setSrStatus('restarting');
+        isListeningRef.current = false;
+        setSrStatus('error');
+        setStatusMsg('Browser live transcription is unavailable. The completed recording will be transcribed after you stop.');
+        setStatusType('info');
       } else if (e.error === 'no-speech') {
         // Normal silence — onend fires next and will restart. No action needed.
         setSrStatus('restarting');
@@ -259,10 +266,55 @@ const RecordingStudio = ({ classroomId, onClose, onUploaded }) => {
     `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
 
   /* ---------- START ---------- */
+  const transcribeRecording = useCallback(async (blob) => {
+    try {
+      const fd = new FormData();
+      const blobType = blob.type || recordingMimeTypeRef.current.split(';')[0];
+      const extension = blobType === 'audio/mp4' ? 'mp4' : blobType === 'audio/ogg' ? 'ogg' : 'webm';
+      fd.append('audio', blob, `recording.${extension}`);
+      fd.append('language', languageRef.current);
+      const token = localStorage.getItem('token');
+      const response = await axios.post('/api/lectures/transcribe-preview', fd, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const text = response.data?.text?.trim();
+      if (text) {
+        finalTextRef.current = text;
+        setDisplayText(finalTextRef.current);
+        setStatusMsg('Recording transcribed successfully.');
+        setStatusType('success');
+      } else {
+        setStatusMsg('No speech was detected in this recording. Check the microphone and try again.');
+        setStatusType('error');
+      }
+    } catch (err) {
+      const message = err.response?.data?.error || err.message || 'Server transcription unavailable.';
+      console.error('[Recording transcription]', message);
+      setSrStatus('error');
+      setStatusMsg(`Recording saved, but transcription failed: ${message}`);
+      setStatusType('error');
+    } finally {
+      setIsTranscribing(false);
+    }
+  }, []);
+
   const handleStart = async () => {
     try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error('Microphone recording is not supported in this browser.');
+      }
+      if (typeof MediaRecorder === 'undefined') {
+        throw new Error('MediaRecorder is not supported in this browser.');
+      }
       // Request mic permission explicitly first
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        },
+        video: false
+      });
       streamRef.current = stream;
 
       // Detect Mic Name
@@ -281,10 +333,29 @@ const RecordingStudio = ({ classroomId, onClose, onUploaded }) => {
       audioBlobRef.current = null;
       audioChunksRef.current = [];
       setAudioUrl('');
-      setStatusMsg('');
+      setIsTranscribing(false);
+      microphoneSignalDetectedRef.current = false;
+      setStatusMsg('Recording audio. Live transcription is starting...');
+      setStatusType('info');
+      if (microphoneCheckRef.current) clearTimeout(microphoneCheckRef.current);
+      microphoneCheckRef.current = setTimeout(() => {
+        if (phaseRef.current === 'recording' && !microphoneSignalDetectedRef.current) {
+          setStatusMsg('No microphone sound was detected. Check the selected microphone and make sure it is not muted.');
+          setStatusType('error');
+        }
+      }, 3000);
 
-      // Setup MediaRecorder
-      const mr = new MediaRecorder(stream, { mimeType: MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/webm' });
+      // Setup MediaRecorder. Use browser-supported formats instead of assuming WebM.
+      const supportedTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/ogg;codecs=opus'
+      ];
+      const mimeType = supportedTypes.find(type => MediaRecorder.isTypeSupported(type));
+      const recordingOptions = mimeType ? { mimeType } : undefined;
+      recordingMimeTypeRef.current = mimeType || 'audio/webm';
+      const mr = new MediaRecorder(stream, recordingOptions);
       mediaRecorderRef.current = mr;
 
       // Setup Audio Visualizer
@@ -300,15 +371,42 @@ const RecordingStudio = ({ classroomId, onClose, onUploaded }) => {
         console.warn('Audio Visualizer setup failed:', err);
       }
 
-      mr.ondataavailable = (e) => { if (e.data.size > 0) audioChunksRef.current.push(e.data); };
+      mr.ondataavailable = (e) => {
+        if (e.data.size > 0) {
+          audioChunksRef.current.push(e.data);
+        }
+      };
+      mr.onerror = (event) => {
+        console.error('[Recording] MediaRecorder error:', event.error || event);
+        isListeningRef.current = false;
+        clearInterval(timerRef.current);
+        setStatusMsg('Recording stopped because the browser audio recorder failed. Please retry.');
+        setStatusType('error');
+        phaseRef.current = 'idle';
+        setPhase('idle');
+        stream.getTracks().forEach(track => track.stop());
+      };
       mr.onstop = () => {
-        const blob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
+        const blobType = recordingMimeTypeRef.current.split(';')[0];
+        const blob = new Blob(audioChunksRef.current, { type: blobType });
+        if (blob.size === 0) {
+          setStatusMsg('No audio was recorded. Record for at least one second and check microphone access.');
+          setStatusType('error');
+          phaseRef.current = 'idle';
+          setPhase('idle');
+          stream.getTracks().forEach(track => track.stop());
+          return;
+        }
         audioBlobRef.current = blob;
         setAudioUrl(URL.createObjectURL(blob));
         stream.getTracks().forEach(t => t.stop());
         phaseRef.current = 'stopped';
         setPhase('stopped');
         setDisplayText(finalTextRef.current); // lock the final text
+        setStatusMsg('Recording saved. Transcribing the complete audio...');
+        setStatusType('info');
+        setIsTranscribing(true);
+        transcribeRecording(blob);
       };
 
       mr.start(1000); // collect every 1s
@@ -331,13 +429,17 @@ const RecordingStudio = ({ classroomId, onClose, onUploaded }) => {
       startVisualizer();
     } catch (err) {
       console.error('[Recording] Start failed:', err);
-      setStatusMsg('Could not access microphone. Please allow microphone permission in your browser and try again.');
+      const message = err?.message?.includes('not supported')
+        ? err.message
+        : 'Could not access microphone. Please allow microphone permission in your browser and try again.';
+      setStatusMsg(message);
       setStatusType('error');
     }
   };
 
   /* ---------- PAUSE ---------- */
   const handlePause = () => {
+    if (microphoneCheckRef.current) clearTimeout(microphoneCheckRef.current);
     if (mediaRecorderRef.current?.state === 'recording') {
       mediaRecorderRef.current.pause();
     }
@@ -354,6 +456,14 @@ const RecordingStudio = ({ classroomId, onClose, onUploaded }) => {
 
   /* ---------- RESUME ---------- */
   const handleResume = () => {
+    microphoneSignalDetectedRef.current = false;
+    if (microphoneCheckRef.current) clearTimeout(microphoneCheckRef.current);
+    microphoneCheckRef.current = setTimeout(() => {
+      if (phaseRef.current === 'recording' && !microphoneSignalDetectedRef.current) {
+        setStatusMsg('No microphone sound was detected. Check the selected microphone and make sure it is not muted.');
+        setStatusType('error');
+      }
+    }, 3000);
     if (mediaRecorderRef.current?.state === 'paused') {
       mediaRecorderRef.current.resume();
     }
@@ -377,6 +487,7 @@ const RecordingStudio = ({ classroomId, onClose, onUploaded }) => {
 
   /* ---------- STOP ---------- */
   const handleStop = () => {
+    if (microphoneCheckRef.current) clearTimeout(microphoneCheckRef.current);
     isListeningRef.current = false; // stop auto-restart loop FIRST
     setSrStatus('');
     if (recognitionRef.current) {
@@ -396,6 +507,11 @@ const RecordingStudio = ({ classroomId, onClose, onUploaded }) => {
   /* ---------- UPLOAD ---------- */
   const handleUpload = async () => {
     if (!audioBlobRef.current) return;
+    if (audioBlobRef.current.size === 0) {
+      setStatusMsg('No audio was recorded. Please make a new recording.');
+      setStatusType('error');
+      return;
+    }
     if (!title.trim()) {
       setStatusMsg('Please enter a lecture title before uploading.');
       setStatusType('error');
@@ -406,7 +522,12 @@ const RecordingStudio = ({ classroomId, onClose, onUploaded }) => {
     setStatusType('info');
 
     const fd = new FormData();
-    fd.append('audio', audioBlobRef.current, 'lecture.webm');
+    const extension = recordingMimeTypeRef.current.startsWith('audio/mp4')
+      ? 'mp4'
+      : recordingMimeTypeRef.current.startsWith('audio/ogg')
+        ? 'ogg'
+        : 'webm';
+    fd.append('audio', audioBlobRef.current, `lecture.${extension}`);
     fd.append('title', title.trim());
     fd.append('transcript', (displayText || finalTextRef.current || '').trim());
     fd.append('classroom_id', classroomId);
@@ -428,6 +549,7 @@ const RecordingStudio = ({ classroomId, onClose, onUploaded }) => {
   };
 
   const handleClose = useCallback(() => {
+    if (microphoneCheckRef.current) clearTimeout(microphoneCheckRef.current);
     isListeningRef.current = false; // stop any pending restarts
     setSrStatus('');
     if (recognitionRef.current) {
@@ -741,9 +863,9 @@ const RecordingStudio = ({ classroomId, onClose, onUploaded }) => {
 
             {/* UPLOAD */}
             {isStopped && (
-              <button onClick={handleUpload} className="btn-interactive"
+              <button onClick={handleUpload} className="btn-interactive" disabled={isTranscribing}
                 style={{ flex: 2, padding: '1.1rem 2rem', borderRadius: '1rem', fontWeight: 800, fontSize: '1.05rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.75rem' }}>
-                <Upload size={22} /> Upload &amp; Generate AI Notes
+                <Upload size={22} /> {isTranscribing ? 'Transcribing recording...' : 'Upload & Generate AI Notes'}
               </button>
             )}
 

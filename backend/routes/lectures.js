@@ -1,12 +1,16 @@
 const express = require('express');
 const multer = require('multer');
 const path = require('path');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
 const db = require('../database');
 const { authenticateToken, authorizeRole } = require('../middleware/authMiddleware');
 const { transcribeOffline } = require('../helpers/audioUtils'); // <-- Offline STT
 const Groq = require('groq-sdk');
 
 const router = express.Router();
+const execFileAsync = promisify(execFile);
+const ffmpegPath = require('@ffmpeg-installer/ffmpeg').path;
 
 // --- IN-MEMORY JOB QUEUE SYSTEM ---
 class JobQueue {
@@ -46,7 +50,9 @@ async function processLectureAI(lectureId, transcriptText, audioFilePath) {
         console.log(`[Worker] Transcript too short or missing. Executing Server-Side STT using Whisper-Tiny on ${audioFilePath}...`);
         try {
             // Reconstruct absolute path to uploads folder
-            const absoluteAudioPath = path.join(__dirname, '..', audioFilePath);
+            const absoluteAudioPath = path.isAbsolute(audioFilePath)
+                ? audioFilePath
+                : path.resolve(__dirname, '..', audioFilePath.replace(/^[/\\]+/, ''));
             const generatedText = await transcribeOffline(absoluteAudioPath);
             if (generatedText && generatedText.trim().length > 5) {
                 transcriptText = generatedText.trim();
@@ -239,14 +245,39 @@ ${JSON.stringify(detailedNotes)}
 }
 
 const storage = multer.diskStorage({
-    destination: './uploads/',
+    destination: path.resolve(__dirname, '..', 'uploads'),
     filename: (req, file, cb) => {
         cb(null, 'lecture-' + Date.now() + path.extname(file.originalname));
     }
 });
-const upload = multer({ storage });
+const upload = multer({
+    storage,
+    limits: { fileSize: 250 * 1024 * 1024 },
+    fileFilter: (req, file, cb) => {
+        const allowedTypes = [
+            'audio/webm',
+            'video/webm',
+            'audio/mp4',
+            'video/mp4',
+            'audio/ogg',
+            'application/ogg'
+        ];
+        if (!allowedTypes.includes(file.mimetype)) {
+            return cb(new Error('Unsupported audio format'));
+        }
+        cb(null, true);
+    }
+});
 
-router.post('/upload', authenticateToken, authorizeRole('teacher'), upload.single('audio'), async (req, res) => {
+router.post('/upload', authenticateToken, authorizeRole('teacher'), (req, res, next) => {
+    upload.single('audio')(req, res, (err) => {
+        if (!err) return next();
+        if (err.code === 'LIMIT_FILE_SIZE') {
+            return res.status(413).json({ error: 'Audio file is too large. Maximum size is 250 MB.' });
+        }
+        return res.status(400).json({ error: err.message || 'Invalid audio file' });
+    });
+}, async (req, res) => {
     const { title, transcript, classroom_id } = req.body;
     const teacher_id = req.user.id;
 
@@ -254,7 +285,20 @@ router.post('/upload', authenticateToken, authorizeRole('teacher'), upload.singl
         return res.status(400).json({ error: 'Audio file, title, and classroom_id are required' });
     }
 
-    const audioUrl = `/uploads/${req.file.filename}`;
+    const sourcePath = req.file.path;
+    const mp3Filename = `${path.parse(req.file.filename).name}.mp3`;
+    const mp3Path = path.resolve(__dirname, '..', 'uploads', mp3Filename);
+    try {
+        await execFileAsync(ffmpegPath, [
+            '-nostdin', '-y', '-i', sourcePath, '-vn',
+            '-c:a', 'libmp3lame', '-b:a', '128k', '-f', 'mp3', mp3Path
+        ], { windowsHide: true });
+    } catch (err) {
+        console.error('[Upload] Could not convert lecture audio to MP3:', err.message);
+        return res.status(500).json({ error: 'Could not convert the recording to a playable audio file.' });
+    }
+
+    const audioUrl = `/uploads/${mp3Filename}`;
     const actualTranscript = transcript || '(No audio transcribed. Please ensure microphone permissions are granted and speak clearly.)';
 
     try {
@@ -263,6 +307,9 @@ router.post('/upload', authenticateToken, authorizeRole('teacher'), upload.singl
             function (err) {
                 if (err) return res.status(500).json({ error: err.message });
                 const lectureId = this.lastID;
+                require('fs').unlink(sourcePath, (unlinkErr) => {
+                    if (unlinkErr) console.warn('[Upload] Could not remove original audio:', unlinkErr.message);
+                });
 
                 // Push to Background Queue
                 aiQueue.push(() => processLectureAI(lectureId, actualTranscript, audioUrl));
@@ -371,7 +418,7 @@ router.get('/:id', authenticateToken, (req, res) => {
             db.all('SELECT * FROM Flashcard WHERE lecture_id = ?', [lectureId], (err, flashcards) => {
                 if (err) return res.status(500).json({ error: err.message });
 
-                db.all('SELECT id, question, option_a, option_b, option_c, option_d FROM MCQ WHERE lecture_id = ?', [lectureId], (err, mcqs) => {
+                db.all('SELECT id, question, option_a, option_b, option_c, option_d, correct_option FROM MCQ WHERE lecture_id = ?', [lectureId], (err, mcqs) => {
                     if (err) return res.status(500).json({ error: err.message });
 
                     db.all('SELECT concept FROM KeyConcept WHERE lecture_id = ?', [lectureId], (err, concepts) => {
@@ -386,13 +433,17 @@ router.get('/:id', authenticateToken, (req, res) => {
                                 if (err) return res.status(500).json({ error: err.message });
 
                                 // Fetch user quiz score
-                                db.get('SELECT score FROM QuizScore WHERE student_id = ? AND lecture_id = ?', [userId, lectureId], (err, scoreRow) => {
+                                db.get('SELECT score, answers_json FROM QuizScore WHERE student_id = ? AND lecture_id = ?', [userId, lectureId], (err, scoreRow) => {
                                     if (err) return res.status(500).json({ error: err.message });
 
                                     let structuredSummaries = { easy: null, medium: null, detailed: null };
                                     summaries.forEach(s => {
                                         structuredSummaries[s.level] = s.content;
                                     });
+                                    const canReviewCorrectAnswers = scoreRow || req.user.role === 'teacher';
+                                    const quizQuestions = canReviewCorrectAnswers
+                                        ? mcqs
+                                        : mcqs.map(({ correct_option, ...mcq }) => mcq);
 
                                 // Fetch progress
                                 db.get('SELECT status FROM LectureProgress WHERE user_id = ? AND lecture_id = ?', [userId, lectureId], (err, progress) => {
@@ -403,7 +454,7 @@ router.get('/:id', authenticateToken, (req, res) => {
                                         timestamps: lecture.timestamps_json ? JSON.parse(lecture.timestamps_json) : [],
                                         summaries: structuredSummaries,
                                         flashcards,
-                                        mcqs,
+                                        mcqs: quizQuestions,
                                         key_concepts: concepts.map(c => c.concept),
                                         user_score: scoreRow ? scoreRow.score : null,
                                         user_answers: scoreRow && scoreRow.answers_json ? JSON.parse(scoreRow.answers_json) : null,
@@ -450,6 +501,11 @@ router.post('/:id/quiz', authenticateToken, authorizeRole('student'), (req, res)
             [studentId, lectureId, studentId, lectureId, score, answersJson], function (err) {
                 if (err) return res.status(500).json({ error: err.message });
 
+                const correctAnswers = {};
+                mcqs.forEach(mcq => {
+                    correctAnswers[mcq.id] = String(mcq.correct_option || '').trim().toUpperCase();
+                });
+
                 // Mark lecture as completed in LectureProgress
                 db.run(`INSERT INTO LectureProgress (user_id, lecture_id, status, last_accessed) 
                         VALUES (?, ?, 'completed', CURRENT_TIMESTAMP)
@@ -457,7 +513,7 @@ router.post('/:id/quiz', authenticateToken, authorizeRole('student'), (req, res)
                         status = 'completed', last_accessed = CURRENT_TIMESTAMP`, 
                         [studentId, lectureId]);
 
-                res.json({ message: 'Quiz submitted successfully', score, maxScore: mcqs.length });
+                res.json({ message: 'Quiz submitted successfully', score, maxScore: mcqs.length, correctAnswers });
             });
     });
 });
@@ -537,7 +593,9 @@ router.delete('/:id', authenticateToken, authorizeRole('teacher'), (req, res) =>
 
         // Delete audio file from disk
         if (lecture.audio_file) {
-            const absolutePath = path.join(__dirname, '..', lecture.audio_file);
+            const absolutePath = path.isAbsolute(lecture.audio_file)
+                ? lecture.audio_file
+                : path.resolve(__dirname, '..', lecture.audio_file.replace(/^[/\\]+/, ''));
             const fs = require('fs');
             try {
                 if (fs.existsSync(absolutePath)) {
